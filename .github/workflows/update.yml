@@ -2,11 +2,10 @@ name: Aluminiumkoers bijwerken
 
 on:
   schedule:
-    # Minuut :17 en niet :00-:05, want GitHub vertraagt of schrapt geplande runs rond het hele uur.
-    # Twee regels, want GitHub rekent in UTC. De controlestap hieronder laat per run
-    # alleen de regel door die bij de huidige NL-tijd hoort (zomer of winter).
-    - cron: '17 6-19 * * 1-5'  # zomertijd (UTC+2): elk uur 08:17-21:17 NL
-    - cron: '17 7-20 * * 1-5'  # wintertijd (UTC+1): elk uur 08:17-21:17 NL
+    # Elke 10 minuten op werkdagen, nooit op :00-:05 (GitHub vertraagt of schrapt runs rond het hele uur).
+    # Slaat GitHub een geplande run over, dan pakt de volgende run (10 minuten later) het op.
+    # UTC 6-20 dekt 08:00-21:59 NL in zowel zomer- als wintertijd; de plan-job filtert op NL-tijd.
+    - cron: '7,17,27,37,47,57 6-20 * * 1-5'
   workflow_dispatch:
 
 permissions:
@@ -22,20 +21,42 @@ jobs:
   plan:
     runs-on: ubuntu-latest
     outputs:
-      run: ${{ steps.tijd.outputs.run }}
+      run: ${{ steps.check.outputs.run }}
     steps:
-      - name: Hoort deze run bij de huidige NL-tijd?
-        id: tijd
+      - name: Is een update nodig?
+        id: check
         env:
           EVENT: ${{ github.event_name }}
-          SCHEDULE: ${{ github.event.schedule }}
+          FEED: https://euralcoeurope.github.io/euralco-marketdata/aluminium.json
+          REPO_FILE: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/public/aluminium.json
+          MAX_AGE_MIN: '50'   # live koers ouder dan dit = bijwerken (dus ca. elk uur)
         run: |
-          OFFSET=$(TZ=Europe/Amsterdam date +%z)
           RUN=false
-          if [ "$EVENT" != "schedule" ]; then RUN=true; fi
-          if [ "$SCHEDULE" = "17 6-19 * * 1-5" ] && [ "$OFFSET" = "+0200" ]; then RUN=true; fi
-          if [ "$SCHEDULE" = "17 7-20 * * 1-5" ] && [ "$OFFSET" = "+0100" ]; then RUN=true; fi
-          echo "event=$EVENT schedule=$SCHEDULE offset=$OFFSET run=$RUN"
+          if [ "$EVENT" != "schedule" ]; then
+            RUN=true; REASON="handmatig gestart"
+          else
+            DOW=$(TZ=Europe/Amsterdam date +%u)
+            HOUR=$(TZ=Europe/Amsterdam date +%-H)
+            if [ "$DOW" -gt 5 ] || [ "$HOUR" -lt 8 ] || [ "$HOUR" -gt 21 ]; then
+              REASON="buiten venster (NL-dag $DOW, uur $HOUR)"
+            else
+              # Kijk naar het LIVE bestand, zodat ook een mislukte Pages-deploy opnieuw wordt gedaan.
+              UPDATED=$(curl -fsS --max-time 20 "$FEED?nocache=$(date +%s)" | jq -r '.updated // empty' || true)
+              # Pages onbereikbaar? Kijk dan naar de kopie in de repo, zodat we niet elke 10 min de API aanroepen.
+              if [ -z "$UPDATED" ]; then
+                UPDATED=$(curl -fsS --max-time 20 "$REPO_FILE" | jq -r '.updated // empty' || true)
+              fi
+              TS=$(date -d "$UPDATED" +%s 2>/dev/null || echo 0)
+              if [ -z "$UPDATED" ] || [ "$TS" -eq 0 ]; then
+                RUN=true; REASON="live bestand niet leesbaar"
+              else
+                AGE=$(( ( $(date +%s) - TS ) / 60 ))
+                if [ "$AGE" -ge "$MAX_AGE_MIN" ]; then RUN=true; fi
+                REASON="live koers is $AGE min oud"
+              fi
+            fi
+          fi
+          echo "run=$RUN ($REASON)"
           echo "run=$RUN" >> "$GITHUB_OUTPUT"
 
   update:
@@ -44,7 +65,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+      url: ${{ steps.deploy.outputs.page_url || steps.deploy2.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -65,5 +86,14 @@ jobs:
       - uses: actions/upload-pages-artifact@v3
         with:
           path: public
+      # Deploy mislukt soms tijdelijk aan de kant van GitHub ("No artifacts named github-pages").
+      # Dan na een minuut één keer opnieuw; lukt dat ook niet, dan doet de volgende run alles opnieuw.
       - id: deploy
+        uses: actions/deploy-pages@v4
+        continue-on-error: true
+      - name: Even wachten voor tweede deploypoging
+        if: steps.deploy.outcome == 'failure'
+        run: sleep 60
+      - id: deploy2
+        if: steps.deploy.outcome == 'failure'
         uses: actions/deploy-pages@v4
