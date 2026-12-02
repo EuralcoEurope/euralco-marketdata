@@ -4,9 +4,15 @@ on:
   schedule:
     # Elk uur op minuut :17 (niet :00-:05). Twee regels vanwege UTC; de plan-job laat alleen
     # de regel door die bij de huidige NL-tijd hoort. Daarnaast versheidscheck op het live bestand.
+    # Externe timer (cron-job.org) start met inputs.check=true: versheidscheck, alleen ma-vr 08:00-21:59 NL.
     - cron: '17 6-19 * * 1-5'  # zomertijd (UTC+2): 08:17-21:17 NL
     - cron: '17 7-20 * * 1-5'  # wintertijd (UTC+1): 08:17-21:17 NL
   workflow_dispatch:
+    inputs:
+      check:
+        description: 'Alleen bijwerken als de koers verouderd is (voor de externe timer)'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -27,18 +33,34 @@ jobs:
         id: check
         env:
           EVENT: ${{ github.event_name }}
+          CHECK: ${{ inputs.check }}
           SCHEDULE: ${{ github.event.schedule }}
           FEED: https://euralcoeurope.github.io/euralco-marketdata/aluminium.json
           REPO_FILE: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/public/aluminium.json
           MAX_AGE_MIN: '40'
         run: |
           RUN=false
+          FRESH=false
+          MAX="$MAX_AGE_MIN"
           OFFSET=$(TZ=Europe/Amsterdam date +%z)
-          if [ "$EVENT" != "schedule" ]; then
-            RUN=true; REASON="handmatig of extern gestart"
-          elif { [ "$SCHEDULE" = "17 6-19 * * 1-5" ] && [ "$OFFSET" = "+0100" ]; } || { [ "$SCHEDULE" = "17 7-20 * * 1-5" ] && [ "$OFFSET" = "+0200" ]; }; then
-            REASON="cronregel hoort niet bij huidige NL-tijd ($OFFSET)"
+          if [ "$EVENT" = "schedule" ]; then
+            if { [ "$SCHEDULE" = "17 6-19 * * 1-5" ] && [ "$OFFSET" = "+0100" ]; } || { [ "$SCHEDULE" = "17 7-20 * * 1-5" ] && [ "$OFFSET" = "+0200" ]; }; then
+              REASON="cronregel hoort niet bij huidige NL-tijd ($OFFSET)"
+            else
+              FRESH=true
+            fi
+          elif [ "$EVENT" = "workflow_dispatch" ] && [ "$CHECK" = "true" ]; then
+            DOW=$(TZ=Europe/Amsterdam date +%u)
+            HOUR=$(TZ=Europe/Amsterdam date +%-H)
+            if [ "$DOW" -ge 6 ] || [ "$HOUR" -lt 8 ] || [ "$HOUR" -ge 22 ]; then
+              REASON="externe timer buiten ma-vr 08:00-21:59 NL"
+            else
+              FRESH=true; MAX=50
+            fi
           else
+            RUN=true; REASON="handmatig of extern gestart"
+          fi
+          if [ "$FRESH" = "true" ]; then
             UPDATED=$(curl -fsS --max-time 20 "$FEED?nocache=$(date +%s)" | jq -r '.updated // empty' || true)
             if [ -z "$UPDATED" ]; then
               UPDATED=$(curl -fsS --max-time 20 "$REPO_FILE" | jq -r '.updated // empty' || true)
@@ -48,8 +70,8 @@ jobs:
               RUN=true; REASON="live bestand niet leesbaar"
             else
               AGE=$(( ( $(date +%s) - TS ) / 60 ))
-              if [ "$AGE" -ge "$MAX_AGE_MIN" ]; then RUN=true; fi
-              REASON="live koers is $AGE min oud"
+              if [ "$AGE" -ge "$MAX" ]; then RUN=true; fi
+              REASON="live koers is $AGE min oud (grens $MAX)"
             fi
           fi
           echo "run=$RUN ($REASON)"
